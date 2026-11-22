@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#1f2937">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="タスクボード">
+<title>Claude タスクボード</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body data-alert="idle">
+<header class="top">
+  <div class="top-row">
+    <h1>Claude タスクボード</h1>
+    <button id="btn-refresh" type="button" class="btn btn-small">読み直す</button>
+  </div>
+  <p id="summary" class="summary"></p>
+</header>
+
+<main>
+  <section id="screen-login" class="login" hidden>
+    <p>Dropbox の共有フォルダから、各 PC の Claude Code のセッションを読みます。</p>
+    <button id="btn-login" type="button" class="btn btn-primary">Dropbox でログイン</button>
+    <p id="login-message" class="note"></p>
+  </section>
+
+  <section id="screen-board" hidden>
+    <div class="sortbar" role="group" aria-label="並び">
+      <span>並び：</span>
+      <button type="button" class="btn btn-small" data-sort="state" aria-pressed="true">状態</button>
+      <button type="button" class="btn btn-small" data-sort="project" aria-pressed="false">プロジェクト</button>
+      <button id="btn-confirm-all" type="button" class="btn btn-small btn-confirm-all" disabled>完了をすべて確認済みに</button>
+    </div>
+    <p id="error" class="error" hidden></p>
+    <div id="list" class="list"></div>
+    <footer class="foot">
+      <p id="share-status" class="share-status"></p>
+      <button id="btn-logout" type="button" class="btn btn-small">ログアウト</button>
+    </footer>
+  </section>
+</main>
+</body>
+</html>

@@ -1,0 +1,15 @@
+* text=auto eol=lf
+*.pdf binary
+*.docx binary
+*.xlsx binary
+*.pptx binary
+*.jpg binary
+*.jpeg binary
+*.png binary
+*.webp binary
+*.ttf binary
+
+# Windows PowerShell 5.1 用。CRLF のまま残す
+ClaudeTaskBoard/** text eol=crlf
+tests/*.ps1 text eol=crlf
+scripts/*.ps1 text eol=crlf

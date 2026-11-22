@@ -1,0 +1,10 @@
+{
+  "name": "claude-taskboard-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "serve:test": "node tools/serve-test.mjs",
+    "deploy": "npx --yes wrangler@4.156.0 pages deploy public --project-name my-taskboard --branch main --commit-dirty=true"
+  }
+}
