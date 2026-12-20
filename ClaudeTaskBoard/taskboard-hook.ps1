@@ -47,7 +47,7 @@ try {
     $h = [ordered]@{
         session_id = $sid; kind = 'code'; cwd = ''; project = ''; status = 'idle'
         prompt = ''; result = ''; message = ''; started = $now; updated = $now
-        finished = ''; notified = ''; transcript = ''; background = ''; host = ''; app = ''
+        finished = ''; notified = ''; transcript = ''; background = ''; host = ''; app = ''; t3thread = ''; orca = ''
     }
     if (Test-Path -LiteralPath $file) {
         try {
@@ -67,6 +67,11 @@ try {
     # どのアプリで動いている会話か（claude-desktop・orca・t3-code など。2026-12-20）。一覧の「アプリ」の列に出す
     $entry = [string]$env:CLAUDE_CODE_ENTRYPOINT
     if ($entry -cmatch '\A[A-Za-z0-9._-]{1,40}\z') { $h.app = $entry }
+    # T3 Code のスレッドの ID（クリックで会話を開くリンクに使う）と、Orca の会話の番号（2026-12-20）
+    $t3 = [string]$env:T3CODE_THREAD_ID
+    if ($t3 -cmatch '\A[A-Za-z0-9-]{1,64}\z') { $h.t3thread = $t3 }
+    $orcaId = [string]$env:ORCA_AGENT_SESSION_ID
+    if ($orcaId -cmatch '\A[A-Za-z0-9-]{1,64}\z') { $h.orca = $orcaId }
 
     switch ([string]$in.hook_event_name) {
         'SessionStart' {

@@ -14,6 +14,7 @@ Add-Type -Namespace ClaudeTaskBoard -Name Native -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
 [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
 [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
+[DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int dwProcessId);
 '@
 [void][ClaudeTaskBoard.Native]::SetProcessDPIAware()
 [void][ClaudeTaskBoard.Native]::SetCurrentProcessExplicitAppUserModelID('ClaudeTaskBoard.App')
@@ -878,7 +879,25 @@ $lv.Add_MouseClick({
     if (((Get-Date) - $script:lastMoved).TotalMilliseconds -lt 1000) { return }
     $o = Get-Selected
     if (-not $o) { return }
-    $link = Get-SessionLink $o
+    # この PC の T3 Code・Orca の会話は、そのアプリで開く（その窓を前に出す。タスクボードは前に戻さない）
+    $kind = Get-OpenKind $o
+    $link = ''
+    if ($kind -eq 't3') {
+        $t3 = Get-T3Link $o
+        if ($t3) {
+            try { [void][ClaudeTaskBoard.Native]::AllowSetForegroundWindow(-1); Start-Process $t3 } catch { }
+        } else {
+            Show-Balloon 6000 'T3 Code' 'この会話を T3 Code の記録から見つけられませんでした。' ([System.Windows.Forms.ToolTipIcon]::Warning)
+        }
+    } elseif ($kind -eq 'orca') {
+        if (Test-Path -LiteralPath $script:OrcaCli) {
+            try { [void][ClaudeTaskBoard.Native]::AllowSetForegroundWindow(-1); Start-Process -FilePath $script:OrcaCli -ArgumentList @('window', 'focus', 'main') -WindowStyle Hidden } catch { }
+        } else {
+            Show-Balloon 6000 'Orca' 'Orca のコマンドが見つかりませんでした。' ([System.Windows.Forms.ToolTipIcon]::Warning)
+        }
+    } else {
+        $link = Get-SessionLink $o
+    }
     if ($link) {
         try {
             Start-Process $link

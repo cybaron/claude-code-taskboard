@@ -546,7 +546,7 @@ Section 13 '共有の状況の文（Get-ShareStatusText）' {
     $script:pub.error = ''
 }
 
-function Invoke-Hook([string]$profileDir, [string]$json, [string]$entry = '') {
+function Invoke-Hook([string]$profileDir, [string]$json, [string]$entry = '', [hashtable]$extraEnv = @{}) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = 'powershell.exe'
     $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $appDir 'taskboard-hook.ps1') + '"'
@@ -557,8 +557,9 @@ function Invoke-Hook([string]$profileDir, [string]$json, [string]$entry = '') {
     $psi.RedirectStandardError = $true
     $psi.EnvironmentVariables['USERPROFILE'] = $profileDir
     # 試験を動かしている会話のアプリの種類を引き継がない（決めた値だけを渡す）
-    $psi.EnvironmentVariables.Remove('CLAUDE_CODE_ENTRYPOINT')
+    foreach ($n in 'CLAUDE_CODE_ENTRYPOINT', 'T3CODE_THREAD_ID', 'ORCA_AGENT_SESSION_ID') { $psi.EnvironmentVariables.Remove($n) }
     if ($entry) { $psi.EnvironmentVariables['CLAUDE_CODE_ENTRYPOINT'] = $entry }
+    foreach ($k in $extraEnv.Keys) { $psi.EnvironmentVariables[$k] = [string]$extraEnv[$k] }
     $p = [System.Diagnostics.Process]::Start($psi)
     $errTask = $p.StandardError.ReadToEndAsync()
     $outTask = $p.StandardOutput.ReadToEndAsync()
@@ -2358,6 +2359,76 @@ Section 44 '軽くするための直し（数え直しの間・Set-Note）' {
     Check '44-h' '時計が戻ったら数え直す' (-not (Test-BackgroundIdle $o2 $now.AddSeconds(-30)))
     $script:BackgroundCheckSec = 0
     $script:bgIdleCache = @{}
+}
+
+Section 45 'Orca・T3 Code の会話を開く' {
+    $loc = { param($app) Make-Session 'x' 'done' 'u1' @{ app = $app } }
+    Check '45-a' 'この PC の T3 Code の行は T3 Code で開く' ((Get-OpenKind (& $loc 't3-code')) -ceq 't3')
+    Check '45-b' 'この PC の Orca の行は Orca を前に出す' ((Get-OpenKind (& $loc 'orca')) -ceq 'orca')
+    Check '45-c' 'Claude のアプリ・分からない行は今までどおり' ((Get-OpenKind (& $loc 'claude-desktop')) -ceq 'claude' -and (Get-OpenKind (& $loc '')) -ceq 'claude')
+    $r = Make-Session 'x' 'done' 'u1' @{ app = 't3-code' }
+    Set-Note $r 'remote' $true
+    Check '45-d' 'ほかの PC の行は今までどおり' ((Get-OpenKind $r) -ceq 'claude')
+    Check '45-e' '大文字が違えば別の値' ((Get-OpenKind (& $loc 'ORCA')) -ceq 'claude')
+
+    # T3 Code の記録を読む（試しのデータベースを作る）
+    $saved = $script:T3DataDir
+    try {
+        $dir = New-TempDir 't3data'
+        $script:T3DataDir = $dir
+        $sid = '11111111-2222-3333-4444-555555555555'
+        $o = Make-Session $sid 'done' 'u1' @{ app = 't3-code' }
+        Check '45-f' '環境の ID のファイルが無ければ空' ((Get-T3Link $o) -ceq '')
+        Write-Utf8 (Join-Path $dir 'environment-id') "env-0001`n"
+        Check '45-g' '記録が無ければ空（例外なし）' ((Get-T3Link $o) -ceq '')
+        if (-not ('CtbTest.Sqlite' -as [type])) {
+            Add-Type -Namespace CtbTest -Name Sqlite -MemberDefinition @'
+[DllImport("winsqlite3.dll", CallingConvention = CallingConvention.StdCall)] static extern int sqlite3_open_v2(byte[] f, out IntPtr db, int flags, IntPtr vfs);
+[DllImport("winsqlite3.dll", CallingConvention = CallingConvention.StdCall)] static extern int sqlite3_exec(IntPtr db, byte[] sql, IntPtr cb, IntPtr arg, IntPtr err);
+[DllImport("winsqlite3.dll", CallingConvention = CallingConvention.StdCall)] static extern int sqlite3_close(IntPtr db);
+public static int Exec(string path, string sql) {
+    IntPtr db; int rc = sqlite3_open_v2(System.Text.Encoding.UTF8.GetBytes(path + "\0"), out db, 6, IntPtr.Zero);
+    if (rc != 0) { if (db != IntPtr.Zero) sqlite3_close(db); return rc; }
+    rc = sqlite3_exec(db, System.Text.Encoding.UTF8.GetBytes(sql + "\0"), IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+    sqlite3_close(db); return rc;
+}
+'@
+        }
+        $db = Join-Path $dir 'statev2.sqlite'
+        $rc = [CtbTest.Sqlite]::Exec($db, ("create table orchestration_v2_projection_provider_threads (thread_id text, payload_json text, updated_at text);" +
+                "insert into orchestration_v2_projection_provider_threads values ('thread-old', '{""nativeThreadRef"":{""driver"":""claudeAgent"",""nativeId"":""$sid""}}', '2026-12-01');" +
+                "insert into orchestration_v2_projection_provider_threads values ('thread-new', '{""nativeThreadRef"":{""driver"":""claudeAgent"",""nativeId"":""$sid""}}', '2026-12-20');" +
+                "insert into orchestration_v2_projection_provider_threads values ('thread-other', '{""nativeThreadRef"":{""nativeId"":""99999999-0000-0000-0000-000000000000""},""note"":""$sid""}', '2026-12-21');"))
+        Check '45-h' '試しのデータベースを作れた' ($rc -eq 0) ("rc=$rc")
+        Check '45-i' '記録から新しいほうのスレッドを引いてリンクにする' ((Get-T3Link $o) -ceq 't3code://threads/env-0001/thread-new') (Get-T3Link $o)
+        $o2 = Make-Session $sid 'done' 'u1' @{ app = 't3-code'; t3thread = 'thread-env' }
+        Check '45-r' 'ほかの欄に同じ ID があっても取り違えない' ((Get-T3Link $o) -cnotmatch 'thread-other')
+        Check '45-j' 'フックが記録したスレッドの ID を先に使う' ((Get-T3Link $o2) -ceq 't3code://threads/env-0001/thread-env') (Get-T3Link $o2)
+        $o3 = Make-Session 'aaaaaaaa-0000-0000-0000-000000000000' 'done' 'u1' @{ app = 't3-code' }
+        Check '45-k' '記録に無い会話は空' ((Get-T3Link $o3) -ceq '')
+        $o4 = Make-Session "x' or 1=1 --" 'done' 'u1' @{ app = 't3-code' }
+        Check '45-l' '形のおかしい会話の ID では読まない' ((Get-T3Link $o4) -ceq '')
+        $o5 = Make-Session $sid 'done' 'u1' @{ app = 't3-code'; t3thread = 'a/b' }
+        Check '45-m' '形のおかしいスレッドの ID は使わず記録から' ((Get-T3Link $o5) -ceq 't3code://threads/env-0001/thread-new') (Get-T3Link $o5)
+        Write-Utf8 (Join-Path $dir 'environment-id') 'env/../x'
+        Check '45-n' '形のおかしい環境の ID ではリンクにしない' ((Get-T3Link $o) -ceq '')
+        Write-Utf8 (Join-Path $dir 'environment-id') 'env-0001'
+        $rc = [CtbTest.Sqlite]::Exec($db, 'drop table orchestration_v2_projection_provider_threads;')
+        Check '45-o' '表が無ければ空（T3 Code の形が変わったとき）' ((Get-T3Link $o) -ceq '')
+    } finally { $script:T3DataDir = $saved }
+
+    # フックが T3 Code のスレッドの ID と Orca の会話の番号を記録する
+    $prof = New-TempDir 'open-profile'
+    $tr = Join-Path $prof 'transcript.jsonl'
+    Write-Utf8 $tr '{}'
+    $h = @{ hook_event_name = 'UserPromptSubmit'; prompt = 'x'; session_id = 'open-hook'; cwd = 'D:\x'; transcript_path = $tr }
+    $r = Invoke-Hook $prof (([pscustomobject]$h) | ConvertTo-Json) 't3-code' @{ T3CODE_THREAD_ID = 'thread-abc'; ORCA_AGENT_SESSION_ID = '25bccfdb-0000-0000-0000-000000000000' }
+    $st = Read-Json (Join-Path $prof '.claude-taskboard\state\open-hook.json')
+    Check '45-p' 'フックがスレッドの ID と Orca の番号を記録する' ($r.exit -eq 0 -and $st.t3thread -ceq 'thread-abc' -and $st.orca -ceq '25bccfdb-0000-0000-0000-000000000000') (Read-Utf8 (Join-Path $prof '.claude-taskboard\state\open-hook.json'))
+    $h.session_id = 'open-hook2'
+    $r = Invoke-Hook $prof (([pscustomobject]$h) | ConvertTo-Json) '' @{ T3CODE_THREAD_ID = 'a b'; ORCA_AGENT_SESSION_ID = '<x>' }
+    $st = Read-Json (Join-Path $prof '.claude-taskboard\state\open-hook2.json')
+    Check '45-q' '形のおかしい値は記録しない' ($st.t3thread -ceq '' -and $st.orca -ceq '')
 }
 
 # ---------------------------------------------------------------------------

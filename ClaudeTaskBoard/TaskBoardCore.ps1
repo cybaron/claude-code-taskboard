@@ -323,6 +323,85 @@ function Get-SessionLink($o) {
     return ''
 }
 
+# ---------- Orca・T3 Code の会話を開く（2026-12-20、利用者の頼み） ----------
+# この PC の行は、どのアプリの会話かで開き方を決める。ほかの PC の行は、今までどおり Get-SessionLink（Claude のアプリ）。
+# T3 Code：t3code://threads/<環境の ID>/<スレッドの ID> を開くと、その会話に移る（T3 Code の中身で確かめた）。
+# Orca：チャットを選ぶコマンドもリンクも無いので、Orca の窓を前に出すだけ（orca window focus main）。
+$script:T3DataDir = Join-Path $(if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }) '.t3\userdata'
+$script:OrcaCli = Join-Path ([string]$env:LOCALAPPDATA) 'Programs\orca\resources\bin\orca.exe'
+$script:IdPattern = '\A[A-Za-z0-9-]{1,64}\z'
+
+function Get-OpenKind($o) {
+    if (-not $o.remote) {
+        if ([string]$o.app -ceq 't3-code') { return 't3' }
+        if ([string]$o.app -ceq 'orca') { return 'orca' }
+    }
+    return 'claude'
+}
+
+# T3 Code の記録（statev2.sqlite）から、Claude Code の会話の ID に当たるスレッドの ID を読む（読むだけ）。
+# Windows に入っている winsqlite3.dll を使う。表の形が変わるなどで読めなければ空
+function Get-T3ThreadFromDb([string]$sessionId, [string]$dbPath) {
+    if ($sessionId -cnotmatch $script:IdPattern -or -not $dbPath -or -not (Test-Path -LiteralPath $dbPath)) { return '' }
+    if (-not ('ClaudeTaskBoard.T3Db' -as [type])) {
+        Add-Type -Namespace ClaudeTaskBoard -Name T3Db -MemberDefinition @'
+[DllImport("winsqlite3.dll", CallingConvention = CallingConvention.StdCall)] static extern int sqlite3_open_v2(byte[] filename, out IntPtr db, int flags, IntPtr vfs);
+[DllImport("winsqlite3.dll", CallingConvention = CallingConvention.StdCall)] static extern int sqlite3_busy_timeout(IntPtr db, int ms);
+[DllImport("winsqlite3.dll", CallingConvention = CallingConvention.StdCall)] static extern int sqlite3_prepare_v2(IntPtr db, byte[] sql, int n, out IntPtr stmt, IntPtr tail);
+[DllImport("winsqlite3.dll", CallingConvention = CallingConvention.StdCall)] static extern int sqlite3_bind_text(IntPtr stmt, int i, byte[] text, int n, IntPtr destructor);
+[DllImport("winsqlite3.dll", CallingConvention = CallingConvention.StdCall)] static extern int sqlite3_step(IntPtr stmt);
+[DllImport("winsqlite3.dll", CallingConvention = CallingConvention.StdCall)] static extern IntPtr sqlite3_column_text(IntPtr stmt, int i);
+[DllImport("winsqlite3.dll", CallingConvention = CallingConvention.StdCall)] static extern int sqlite3_finalize(IntPtr stmt);
+[DllImport("winsqlite3.dll", CallingConvention = CallingConvention.StdCall)] static extern int sqlite3_close(IntPtr db);
+static byte[] Z(string s) { return System.Text.Encoding.UTF8.GetBytes(s + "\0"); }
+public static string First(string path, string sql, string param) {
+    IntPtr db; IntPtr stmt = IntPtr.Zero;
+    if (sqlite3_open_v2(Z(path), out db, 1, IntPtr.Zero) != 0) { if (db != IntPtr.Zero) sqlite3_close(db); return null; }
+    try {
+        sqlite3_busy_timeout(db, 500);
+        if (sqlite3_prepare_v2(db, Z(sql), -1, out stmt, IntPtr.Zero) != 0) return null;
+        byte[] p = System.Text.Encoding.UTF8.GetBytes(param);
+        sqlite3_bind_text(stmt, 1, p, p.Length, new IntPtr(-1));
+        if (sqlite3_step(stmt) != 100) return null;
+        IntPtr t = sqlite3_column_text(stmt, 0);
+        if (t == IntPtr.Zero) return null;
+        int len = 0; while (System.Runtime.InteropServices.Marshal.ReadByte(t, len) != 0) len++;
+        byte[] b = new byte[len]; System.Runtime.InteropServices.Marshal.Copy(t, b, 0, len);
+        return System.Text.Encoding.UTF8.GetString(b);
+    } finally {
+        if (stmt != IntPtr.Zero) sqlite3_finalize(stmt);
+        sqlite3_close(db);
+    }
+}
+'@
+    }
+    # Claude Code の会話の ID は payload_json の nativeThreadRef.nativeId に入っている（2026-12-20 に本物で確かめた）。
+    # ほかの欄に同じ ID が入っていても取り違えないよう、その欄だけで比べる。JSON の読み方が使えない部品なら、その欄の形ちょうどで探す。
+    # 書き込み中の待ちは 0.5 秒まで（画面を止めない）
+    $tbl = 'orchestration_v2_projection_provider_threads'
+    $tries = @(
+        @("select thread_id from $tbl where json_extract(payload_json, '`$.nativeThreadRef.nativeId') = ?1 order by updated_at desc limit 1", $sessionId),
+        @("select thread_id from $tbl where instr(payload_json, ?1) > 0 order by updated_at desc limit 1", ('"nativeId":"' + $sessionId + '"'))
+    )
+    foreach ($q in $tries) {
+        try { $t = [ClaudeTaskBoard.T3Db]::First($dbPath, $q[0], $q[1]) } catch { continue }
+        if ([string]$t -cmatch $script:IdPattern) { return [string]$t }
+    }
+    return ''
+}
+
+function Get-T3Link($o) {
+    $envFile = Join-Path $script:T3DataDir 'environment-id'
+    $envId = ''
+    try { $envId = ([System.IO.File]::ReadAllText($envFile)).Trim() } catch { return '' }
+    if ($envId -cnotmatch $script:IdPattern) { return '' }
+    # フックが記録したスレッドの ID（T3 Code が T3CODE_THREAD_ID を渡したとき）を先に使い、無ければ T3 Code の記録から読む
+    $thread = [string]$o.t3thread
+    if ($thread -cnotmatch $script:IdPattern) { $thread = Get-T3ThreadFromDb ([string]$o.session_id) (Join-Path $script:T3DataDir 'statev2.sqlite') }
+    if (-not $thread) { return '' }
+    return 't3code://threads/' + $envId + '/' + $thread
+}
+
 # ---------- 指示の欄に出す文 ----------
 # 貼り付けや定期実行は目印のタグで囲まれて届くので、タグだけ外して中身を残す。
 # コマンドはタグの組み合わせで届くので、人が打った形（/名前 引数）に戻す。
