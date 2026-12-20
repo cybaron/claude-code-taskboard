@@ -53,6 +53,9 @@ function Reset-Core {
     # 本物の %TEMP%\claude を見ない（裏のコマンドの出力の置き場）
     $script:ClaudeTempRoot = Join-Path $script:work 'no-claude-temp'
     $script:BackgroundIdleMinutes = 30
+    # 試験ではファイルを書き換えてすぐ結果を見るので、数え直しの間を空けない（Section 44 で間を確かめる）
+    $script:BackgroundCheckSec = 0
+    $script:bgIdleCache = @{}
     $script:rcNext = [datetime]::MinValue
     $script:rcCache = @{}
 }
@@ -2316,6 +2319,45 @@ Section 43 'どのアプリの会話か（アプリの列）' {
     $h.session_id = 'app-hook2'
     $r = Invoke-Hook $prof (([pscustomobject]$h) | ConvertTo-Json) 'a b<c>'
     Check '43-s' '形のおかしい値は記録しない' ((Read-Json (Join-Path $prof '.claude-taskboard\state\app-hook2.json')).app -ceq '')
+}
+
+Section 44 '軽くするための直し（数え直しの間・Set-Note）' {
+    # Set-Note は Add-Member -Force と同じ
+    $o = '{"eff":"running","n":1}' | ConvertFrom-Json
+    Set-Note $o 'eff' 'done'
+    Set-Note $o 'pc' 'PC-A'
+    Check '44-a' 'あれば置き換え、無ければ足す' ($o.eff -ceq 'done' -and $o.pc -ceq 'PC-A' -and @($o.PSObject.Properties).Count -eq 3)
+    $c = $o.PSObject.Copy()
+    Set-Note $c 'eff' 'stale'
+    Check '44-b' '写しを変えても元は変わらない' ($o.eff -ceq 'done' -and $c.eff -ceq 'stale')
+    Set-Note $o 'n' 'text'
+    Check '44-c' '値の種類が変わってもよい' ($o.n -ceq 'text')
+
+    # 裏で作業中の見張り：数え直しは決めた秒数に 1 回。updated が変われば、すぐ数え直す
+    $tempRoot = New-TempDir 'claude-temp44'
+    $script:ClaudeTempRoot = $tempRoot
+    $script:BackgroundCheckSec = 60
+    $script:bgIdleCache = @{}
+    $logs = New-TempDir 'logs44'
+    $tr = Join-Path $logs 'b44.jsonl'
+    Write-Utf8 $tr '{}'
+    $now = Get-Date
+    $old = $now.AddMinutes(-45)
+    (Get-Item -LiteralPath $tr).LastWriteTime = $old
+    $o = [pscustomobject]@{ session_id = 'b44'; updated = $old.ToString('o'); transcript = $tr }
+    Check '44-d' '何も書かれていなければ完了とみなす' (Test-BackgroundIdle $o $now)
+    (Get-Item -LiteralPath $tr).LastWriteTime = $now
+    Check '44-e' '60 秒たつまでは前の数え方のまま' (Test-BackgroundIdle $o $now.AddSeconds(30))
+    Check '44-f' '60 秒たてば数え直す（書かれていたので作業中）' (-not (Test-BackgroundIdle $o $now.AddSeconds(61)))
+    (Get-Item -LiteralPath $tr).LastWriteTime = $old
+    $script:bgIdleCache = @{}
+    $null = Test-BackgroundIdle $o $now
+    (Get-Item -LiteralPath $tr).LastWriteTime = $now
+    $o2 = [pscustomobject]@{ session_id = 'b44'; updated = $old.AddSeconds(1).ToString('o'); transcript = $tr }
+    Check '44-g' 'updated が変われば、すぐ数え直す' (-not (Test-BackgroundIdle $o2 $now.AddSeconds(5)))
+    Check '44-h' '時計が戻ったら数え直す' (-not (Test-BackgroundIdle $o2 $now.AddSeconds(-30)))
+    $script:BackgroundCheckSec = 0
+    $script:bgIdleCache = @{}
 }
 
 # ---------------------------------------------------------------------------

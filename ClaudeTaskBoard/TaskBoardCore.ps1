@@ -420,7 +420,7 @@ function Update-RcOff([object[]]$items, [datetime]$now) {
         $val = ''
         # 見たあとに新しい動き（指示・返事）があれば、つながり直したとみなす
         if ($c -and $c.updated -eq [string]$o.updated -and $o.eff -ne 'ended') { $val = [string]$c.off }
-        $o | Add-Member -NotePropertyName rcOff -NotePropertyValue $val -Force
+        Set-Note $o 'rcOff' $val
     }
 }
 
@@ -466,12 +466,43 @@ function Get-LastActivity($o) {
 }
 
 # 裏で作業中の行が、最後の返事（updated）からも、最後に書かれたときからも、決めた分より長く何も無いか
+# フォルダを数え直すのは BackgroundCheckSec 秒に 1 回（1.5 秒ごとに数えると 1 件 100ms ほどかかり、画面が引っかかった。2026-12-20）。
+# 決まりは「30 分何も無ければ完了」なので、1 分遅れても変わらない。新しい動き（updated が変わった）があればすぐ数え直す
+$script:BackgroundCheckSec = 60
+$script:bgIdleCache = @{}   # session_id -> @{ updated; at; last }
 function Test-BackgroundIdle($o, [datetime]$now) {
     try { $upd = [datetime]$o.updated } catch { return $false }
     $limit = $now.AddMinutes(-$script:BackgroundIdleMinutes)
     if ($upd -gt $limit) { return $false }
-    $last = Get-LastActivity $o
+    $sid = [string]$o.session_id
+    $c = $script:bgIdleCache[$sid]
+    if ($c -and $script:BackgroundCheckSec -gt 0 -and $c.updated -eq [string]$o.updated -and $now -ge $c.at -and $now -lt $c.at.AddSeconds($script:BackgroundCheckSec)) {
+        $last = $c.last
+    } else {
+        $last = Get-LastActivity $o
+        $script:bgIdleCache[$sid] = @{ updated = [string]$o.updated; at = $now; last = $last }
+    }
     return ($null -eq $last -or $last -le $limit)
+}
+
+# 行に項目を足す・置き換える。Add-Member は 1 回 0.3ms ほどかかり、1.5 秒ごとに数百回呼ぶと画面が引っかかった（2026-12-20）。
+# 中身は Add-Member -NotePropertyName … -Force と同じ（あれば値を置き換え、無ければ足す）
+function Set-Note($o, [string]$name, $value) {
+    $p = $o.PSObject.Properties[$name]
+    if ($p -and $p.MemberType -eq 'NoteProperty') { $p.Value = $value; return }
+    if ($p) { $o.PSObject.Properties.Remove($name) }
+    $o.PSObject.Properties.Add((New-Object System.Management.Automation.PSNoteProperty($name, $value)))
+}
+
+# いくつもの項目をまとめて足す（関数を呼ぶ手間も 1 回 0.1ms ほどかかるので、1 件に 1 回にする）
+function Set-Notes($o, $values) {
+    $props = $o.PSObject.Properties
+    foreach ($k in $values.Keys) {
+        $p = $props[$k]
+        if ($p -and $p.MemberType -eq 'NoteProperty') { $p.Value = $values[$k]; continue }
+        if ($p) { $props.Remove($k) }
+        $props.Add((New-Object System.Management.Automation.PSNoteProperty($k, $values[$k])))
+    }
 }
 
 # ---------- この PC のセッション ----------
@@ -481,6 +512,10 @@ function Read-LocalStates([string]$stateDir, [string]$pc) {
             $o = [System.IO.File]::ReadAllText($f.FullName, [System.Text.Encoding]::UTF8) | ConvertFrom-Json -ErrorAction Stop
         } catch { continue }
         $eff = [string]$o.status
+        # 会話の記録は 1 件につき 1 回だけ見る（ID・中断・名前・アプリを、覚えた中身からまとめて取る。2026-12-20）
+        $tr = [string]$o.transcript
+        $bridge = Get-BridgeId $tr
+        $bc = if ($tr) { $script:bridgeCache[$tr] } else { $null }
         # 許可待ちのあと会話ログが更新されていれば、許可されて作業を再開したとみなす
         # （会話ログはこの PC にしかないので、ここで判定して結果を共有する）
         if ($eff -eq 'permission' -and $o.transcript -and $o.notified) {
@@ -491,11 +526,11 @@ function Read-LocalStates([string]$stateDir, [string]$pc) {
         }
         # 実行中・許可待ちのまま、会話ログに止めた印が残っていれば「中断」にする（結果を共有する）
         if ($eff -in 'running', 'permission') {
-            $stopped = Get-StoppedTime ([string]$o.transcript)
+            $stopped = if ($bc) { [string]$bc.stoppedAt } else { '' }
             if ($stopped) {
                 $eff = 'stopped'
                 if ($stopped -ne 'unknown') {
-                    try { $o | Add-Member -NotePropertyName finished -NotePropertyValue (([datetime]$stopped).ToString('o')) -Force } catch { }
+                    try { Set-Note $o 'finished' (([datetime]$stopped).ToString('o')) } catch { }
                 }
             }
         }
@@ -504,8 +539,8 @@ function Read-LocalStates([string]$stateDir, [string]$pc) {
         if ($eff -eq 'background' -and $o.updated) {
             if (Test-BackgroundIdle $o (Get-Date)) {
                 $eff = 'done'
-                $o | Add-Member -NotePropertyName finished -NotePropertyValue ([string]$o.updated) -Force
-                $o | Add-Member -NotePropertyName bgIdle -NotePropertyValue $true -Force
+                Set-Note $o 'finished' ([string]$o.updated)
+                Set-Note $o 'bgIdle' $true
             }
         }
         # 終了して1日以上たったものは自動で片付ける
@@ -514,18 +549,14 @@ function Read-LocalStates([string]$stateDir, [string]$pc) {
                 if (([datetime]$o.updated) -lt (Get-Date).AddDays(-1)) { Remove-Item -LiteralPath $f.FullName -Force; continue }
             } catch { }
         }
-        $o | Add-Member -NotePropertyName eff -NotePropertyValue $eff -Force
-        $o | Add-Member -NotePropertyName sched -NotePropertyValue (Get-ScheduledName ([string]$o.prompt)) -Force
-        $o | Add-Member -NotePropertyName prompt -NotePropertyValue (Format-Prompt ([string]$o.prompt)) -Force
-        $o | Add-Member -NotePropertyName bridge -NotePropertyValue (Get-BridgeId ([string]$o.transcript)) -Force
-        $o | Add-Member -NotePropertyName title -NotePropertyValue (Get-SessionTitle ([string]$o.transcript)) -Force
         # フックが記録した値を先に使い、無ければ会話の記録から読む
         $app = [string]$o.app
-        if ($app -cnotmatch '\A[A-Za-z0-9._-]{1,40}\z') { $app = Get-SessionApp ([string]$o.transcript) }
-        $o | Add-Member -NotePropertyName app -NotePropertyValue $app -Force
-        $o | Add-Member -NotePropertyName file -NotePropertyValue $f.FullName -Force
-        $o | Add-Member -NotePropertyName pc -NotePropertyValue $pc -Force
-        $o | Add-Member -NotePropertyName remote -NotePropertyValue $false -Force
+        if ($app -cnotmatch '\A[A-Za-z0-9._-]{1,40}\z') { $app = if ($bc) { [string]$bc.app } else { '' } }
+        Set-Notes $o ([ordered]@{
+                eff = $eff; sched = (Get-ScheduledName ([string]$o.prompt)); prompt = (Format-Prompt ([string]$o.prompt))
+                bridge = $bridge; title = $(if ($bc) { [string]$bc.title } else { '' }); app = $app
+                file = $f.FullName; pc = $pc; remote = $false
+            })
         $o
     }
 }
@@ -638,12 +669,12 @@ function Get-RemoteItems([object[]]$snaps) {
         foreach ($s in $snap.sessions) {
             $o = $s.PSObject.Copy()
             if ($snap.stale -and $s.eff -in $script:ActiveEffs) {
-                $o | Add-Member -NotePropertyName eff -NotePropertyValue 'stale' -Force
+                Set-Note $o 'eff' 'stale'
             }
-            $o | Add-Member -NotePropertyName file -NotePropertyValue '' -Force
-            $o | Add-Member -NotePropertyName pc -NotePropertyValue $snap.pc -Force
-            $o | Add-Member -NotePropertyName remote -NotePropertyValue $true -Force
-            $o | Add-Member -NotePropertyName lastContact -NotePropertyValue $snap.publishedAt -Force
+            Set-Note $o 'file' ''
+            Set-Note $o 'pc' $snap.pc
+            Set-Note $o 'remote' $true
+            Set-Note $o 'lastContact' $snap.publishedAt
             $o
         }
     }
@@ -759,7 +790,7 @@ function Merge-Items([object[]]$localItems, [object[]]$remoteItems) {
     @(@($localItems) + @($remoteItems)) |
         Where-Object { $_ -and -not (Test-Hidden $_) } |
         ForEach-Object {
-            if (Test-Confirmed $_) { $_ | Add-Member -NotePropertyName eff -NotePropertyValue 'confirmed' -Force }
+            if (Test-Confirmed $_) { Set-Note $_ 'eff' 'confirmed' }
             $_
         } |
         Sort-Object @{ Expression = { $r = $script:Order[[string]$_.eff]; if ($null -eq $r) { 11 } else { $r } } }, @{ Expression = { [string]$_.updated }; Descending = $true }
