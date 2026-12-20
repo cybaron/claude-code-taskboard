@@ -168,7 +168,10 @@ function renderCard(o, now) {
     const line1 = el('span', 'line1');
     const time = el('span', 'time', core.formatTime(o, now));
     time.dataset.sid = o.session_id;
-    line1.append(el('span', 'badge', core.stateLabel(o)), time, el('span', 'pc', o.pc));
+    line1.append(el('span', 'badge', core.stateLabel(o)), time);
+    const app = core.appLabel(o.app);
+    if (app) line1.append(el('span', 'app', app));
+    line1.append(el('span', 'pc', o.pc));
     const line2 = el('span', 'line2');
     line2.append(el('span', 'proj', o.project || '（プロジェクトなし）'));
     if (o.title) line2.append(el('span', 'title', o.title));
@@ -187,6 +190,7 @@ function renderDetail(o, now) {
     const row = (k, v) => { if (!v) return; dl.append(el('dt', null, k), el('dd', null, v)); };
     row('状態', core.stateLabel(o) + '　' + core.formatTime(o, now));
     row('セッション名', o.title);
+    row('アプリ', core.appLabel(o.app));
     row('PC', o.pc);
     row('フォルダ', o.cwd);
     if (o.eff === 'permission') row('通知', o.message);

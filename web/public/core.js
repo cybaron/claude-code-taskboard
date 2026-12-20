@@ -171,6 +171,15 @@ export function buildItems(snaps, confirmed) {
 
 // ---------- リモート操作が切れた会話（TaskBoardCore.ps1 の Update-RcOff・Format-RcOff と同じ） ----------
 // rcOff：記録する側の PC が、Claude のアプリが起動し直したあとに会話ログが書かれていない会話に付ける（アプリの起動の時刻。動いていなければ 'noapp'）
+// アプリの種類（entrypoint の値）を、一覧に出す名前にする（TaskBoardCore.ps1 の Get-AppLabel と同じ）。
+// 知らない値はそのまま出す。決まった形でない値は出さない
+const APP_LABEL = { 'claude-desktop': 'Claude アプリ', orca: 'Orca', 't3-code': 'T3 Code' };
+export function appLabel(app) {
+    const v = typeof app === 'string' ? app : '';
+    if (!/^[A-Za-z0-9._-]{1,40}$/.test(v)) return '';
+    return Object.prototype.hasOwnProperty.call(APP_LABEL, v) ? APP_LABEL[v] : v;
+}
+
 export function stateLabel(o) {
     const label = LABEL[o.eff] || String(o.eff || '');
     return o.rcOff ? label + '・切断' : label;

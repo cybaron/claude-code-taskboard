@@ -208,6 +208,7 @@ function Get-BridgeId([string]$path) {
     $id = if ($cached) { [string]$cached.id } else { '' }
     $title = if ($cached) { [string]$cached.title } else { '' }
     $stoppedAt = if ($cached) { [string]$cached.stoppedAt } else { '' }
+    $app = if ($cached) { [string]$cached.app } else { '' }
     try {
         $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
         try {
@@ -233,10 +234,13 @@ function Get-BridgeId([string]$path) {
             try { $title = [string](('"' + $m[$m.Count - 1].Groups[1].Value + '"') | ConvertFrom-Json -ErrorAction Stop) } catch { }
             if ($title.Length -gt 200) { $title = $title.Substring(0, 200) }
         }
+        # どのアプリの会話か（会話の行ごとに入る "entrypoint"。フックが記録する前からある会話の分。2026-12-20）
+        $m = [regex]::Matches($text, '"entrypoint"\s*:\s*"([A-Za-z0-9._-]{1,40})"')
+        if ($m.Count -gt 0) { $app = $m[$m.Count - 1].Groups[1].Value }
         # 読み飛ばした分に次の指示があるかもしれないので、前の中断は引き継がない
         if ($skipped) { $stoppedAt = '' }
         $stoppedAt = Get-StoppedAt $text $stoppedAt
-        $script:bridgeCache[$path] = @{ len = $len; id = $id; title = $title; stoppedAt = $stoppedAt }
+        $script:bridgeCache[$path] = @{ len = $len; id = $id; title = $title; stoppedAt = $stoppedAt; app = $app }
     } catch { }
     return $id
 }
@@ -289,6 +293,24 @@ function Get-SessionTitle([string]$path) {
     $cached = $script:bridgeCache[$path]
     if ($cached) { return [string]$cached.title }
     return ''
+}
+
+function Get-SessionApp([string]$path) {
+    if (-not $path) { return '' }
+    $null = Get-BridgeId $path
+    $cached = $script:bridgeCache[$path]
+    if ($cached) { return [string]$cached.app }
+    return ''
+}
+
+# アプリの種類（entrypoint の値）を、一覧に出す名前にする。web/public/core.js の appLabel と同じ。
+# 知らない値はそのまま出す。決まった形でない値（ほかの PC のファイルから来たもの）は出さない
+$script:AppLabel = @{ 'claude-desktop' = 'Claude アプリ'; 'orca' = 'Orca'; 't3-code' = 'T3 Code' }
+function Get-AppLabel([string]$app) {
+    if ($app -cnotmatch '\A[A-Za-z0-9._-]{1,40}\z') { return '' }
+    # 大文字と小文字を区別する（携帯版と同じ。ハッシュの引き当ては区別しないので、名前の一覧で見る）
+    if (@($script:AppLabel.Keys) -ccontains $app) { return $script:AppLabel[$app] }
+    return $app
 }
 
 # 開くリンクを作る。ほかの PC のファイルから来た値なので、決まった形のときだけリンクにする。
@@ -497,6 +519,10 @@ function Read-LocalStates([string]$stateDir, [string]$pc) {
         $o | Add-Member -NotePropertyName prompt -NotePropertyValue (Format-Prompt ([string]$o.prompt)) -Force
         $o | Add-Member -NotePropertyName bridge -NotePropertyValue (Get-BridgeId ([string]$o.transcript)) -Force
         $o | Add-Member -NotePropertyName title -NotePropertyValue (Get-SessionTitle ([string]$o.transcript)) -Force
+        # フックが記録した値を先に使い、無ければ会話の記録から読む
+        $app = [string]$o.app
+        if ($app -cnotmatch '\A[A-Za-z0-9._-]{1,40}\z') { $app = Get-SessionApp ([string]$o.transcript) }
+        $o | Add-Member -NotePropertyName app -NotePropertyValue $app -Force
         $o | Add-Member -NotePropertyName file -NotePropertyValue $f.FullName -Force
         $o | Add-Member -NotePropertyName pc -NotePropertyValue $pc -Force
         $o | Add-Member -NotePropertyName remote -NotePropertyValue $false -Force
@@ -517,7 +543,7 @@ function New-SnapshotJson([string]$pc, [object[]]$sessions, [int]$heartbeatSec, 
                 result = [string]$o.result; message = [string]$o.message; started = [string]$o.started
                 updated = [string]$o.updated; finished = [string]$o.finished; notified = [string]$o.notified
                 bridge = [string]$o.bridge; background = [string]$o.background; title = [string]$o.title
-                bgIdle = [bool]$o.bgIdle; sched = [string]$o.sched; rcOff = [string]$o.rcOff
+                bgIdle = [bool]$o.bgIdle; sched = [string]$o.sched; rcOff = [string]$o.rcOff; app = [string]$o.app
             })
     }
     return ([pscustomobject][ordered]@{
@@ -533,7 +559,7 @@ function Publish-Snapshot([string]$shareDir, [string]$pc, [object[]]$items, [dat
     $revive = @($revive | Where-Object { $_ })
     $active = @($code | Where-Object { $_.eff -in $script:ActiveEffs }).Count -gt 0
     $hb = if ($active) { $script:HeartbeatActiveSec } else { $script:HeartbeatIdleSec }
-    $sig = ($code | ForEach-Object { '{0}|{1}|{2}|{3}|{4}|{5}' -f $_.session_id, $_.eff, $_.updated, $_.bridge, $_.title, $_.rcOff }) -join ';'
+    $sig = ($code | ForEach-Object { '{0}|{1}|{2}|{3}|{4}|{5}|{6}' -f $_.session_id, $_.eff, $_.updated, $_.bridge, $_.title, $_.rcOff, $_.app }) -join ';'
     $sig += '#' + (($revive | ForEach-Object { '{0}|{1}' -f $_.id, $_.code }) -join ';')
     $path = Join-Path $shareDir ('snapshot-' + $pc + '.json')
     $exists = Test-Path -LiteralPath $path
@@ -1118,4 +1144,147 @@ function Get-ReviveNotices([object[]]$snaps, [datetime]$now) {
         $req.shown = $true
         $st
     }
+}
+
+# ---------- タスク一覧（claude space\00_タスク一覧.json） ----------
+# どのアプリから頼まれた Claude も、自分の作業をこのファイルに書く（共通の CLAUDE.md の「タスク一覧への記録ルール」）。
+# 常駐アプリは読むだけ。書きかけを読んだとき・読めないときは、前に読めた中身のまま出し、次の回にまた読む
+$script:TaskStaleHours = 2      # 作業中のまま、これだけ更新が無ければ「止まっているかも」
+$script:TaskShowDays = 3        # 完了・中断は、ふだんはこの日数のぶんだけ出す
+$script:TaskOrder = @{ waiting = 0; running = 1; stopped = 2; done = 3 }
+$script:TaskLabel = @{ waiting = '確認待ち'; running = '作業中'; stopped = '中断'; done = '完了' }
+$script:taskCache = @{ stamp = ''; tasks = $null; error = ''; readAt = [datetime]::MinValue }
+
+# ファイルの場所。config.json の taskListFile があればそれ。無ければ Dropbox の info.json の場所の下の
+# claude space（PC によって info.json の場所の深さが違うので、1 つ下のフォルダの claude space も探す）
+function Get-TaskListFile([string]$baseDir) {
+    $cfgPath = Join-Path $baseDir '.claude-taskboard\config.json'
+    if (Test-Path -LiteralPath $cfgPath) {
+        try {
+            $cfg = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json -ErrorAction Stop
+            if ($cfg.PSObject.Properties['taskListFile'] -and $cfg.taskListFile) { return [string]$cfg.taskListFile }
+        } catch { }
+    }
+    foreach ($root in @($env:LOCALAPPDATA, $env:APPDATA)) {
+        if (-not $root) { continue }
+        $info = Join-Path $root 'Dropbox\info.json'
+        if (-not (Test-Path -LiteralPath $info)) { continue }
+        try {
+            $d = [System.IO.File]::ReadAllText($info, [System.Text.Encoding]::UTF8) | ConvertFrom-Json -ErrorAction Stop
+            foreach ($acct in @($d.business, $d.personal)) {
+                if (-not ($acct -and $acct.path)) { continue }
+                $p = [string]$acct.path
+                $dirs = @(Join-Path $p 'claude space')
+                try { $dirs += @(Get-ChildItem -LiteralPath $p -Directory -ErrorAction Stop | ForEach-Object { Join-Path $_.FullName 'claude space' }) } catch { }
+                foreach ($dir in $dirs) {
+                    if (Test-Path -LiteralPath $dir -PathType Container) { return (Join-Path $dir '00_タスク一覧.json') }
+                }
+            }
+        } catch { }
+    }
+    return ''
+}
+
+function ConvertTo-TaskTime($v) {
+    if (-not $v) { return $null }
+    try { return ([System.DateTimeOffset]::Parse([string]$v, [System.Globalization.CultureInfo]::InvariantCulture)).LocalDateTime } catch { return $null }
+}
+
+# 読み込み。ファイルの時刻と大きさが前と同じなら読み直さない。
+# 読めないとき（書き換えの途中・壊れた中身・見つからない）は、前に読めた中身を返し、error に理由を入れる
+function Read-TaskList([string]$file, [datetime]$now) {
+    $c = $script:taskCache
+    if (-not $file) { $c.error = 'タスク一覧のファイルの場所が分かりません'; return @($c.tasks | Where-Object { $_ }) }
+    $fi = $null
+    try { $fi = New-Object System.IO.FileInfo($file); if (-not $fi.Exists) { $fi = $null } } catch { $fi = $null }
+    if (-not $fi) { $c.error = 'タスク一覧のファイルが見つかりません'; $c.stamp = ''; return @($c.tasks | Where-Object { $_ }) }
+    $stamp = '{0}|{1}' -f $fi.LastWriteTimeUtc.Ticks, $fi.Length
+    if ($stamp -eq $c.stamp -and $null -ne $c.tasks) { return @($c.tasks) }
+    try {
+        $fs = New-Object System.IO.FileStream($file, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+        try {
+            $sr = New-Object System.IO.StreamReader($fs, (New-Object System.Text.UTF8Encoding($false)), $true)
+            $text = $sr.ReadToEnd()
+        } finally { $fs.Dispose() }
+        $d = $text | ConvertFrom-Json -ErrorAction Stop
+        # tasks が配列でないもの（null・{}）は、壊れた中身として扱う（空の一覧として受け取ると、直ったときに全部を知らせてしまう）
+        if (-not $d -or -not $d.PSObject.Properties['tasks'] -or $d.tasks -isnot [array]) { throw 'tasks が配列ではありません' }
+        $list = foreach ($t in @($d.tasks)) {
+            if (-not $t -or -not $t.PSObject.Properties['id'] -or -not [string]$t.id) { continue }
+            $get = { param($n) if ($t.PSObject.Properties[$n]) { [string]$t.$n } else { '' } }
+            [pscustomobject]@{
+                id = [string]$t.id; title = (& $get 'title'); project = (& $get 'project'); app = (& $get 'app')
+                status = (& $get 'status'); summary = (& $get 'summary'); next = (& $get 'next')
+                created = (ConvertTo-TaskTime (& $get 'created_at')); updated = (ConvertTo-TaskTime (& $get 'updated_at'))
+            }
+        }
+        $c.tasks = @($list | Where-Object { $_ })
+        $c.stamp = $stamp
+        $c.error = ''
+        $c.readAt = $now
+    } catch {
+        # stamp は変えない（次の回にまた読む）
+        $c.error = 'タスク一覧を読めませんでした（書き換えの途中かもしれません）'
+    }
+    return @($c.tasks | Where-Object { $_ })
+}
+
+function Test-TaskStale($t, [datetime]$now) {
+    return ($t.status -eq 'running' -and $t.updated -and $t.updated -le $now.AddHours(-$script:TaskStaleHours))
+}
+
+# 出す行を選んで並べる。$project・$app は '' ならすべて。$showOld が無ければ、完了・中断は直近 3 日だけ。
+# 並びは 確認待ち→作業中→中断→完了（知らない状態は最後）、同じ状態の中は更新の新しい順。
+# $key が 'project' ならプロジェクト名の順（中の数字は数の大きさで比べる。名前の無い行は最後）を先にする
+function Get-TaskView([object[]]$tasks, [datetime]$now, [string]$project, [string]$app, [bool]$showOld, [string]$key = 'state') {
+    $from = $now.AddDays(-$script:TaskShowDays)
+    $rows = @($tasks | Where-Object {
+        $_ -and
+        (-not $project -or $_.project -eq $project) -and
+        (-not $app -or $_.app -eq $app) -and
+        ($showOld -or $_.status -notin 'done', 'stopped' -or ($_.updated -and $_.updated -ge $from))
+    })
+    $sorts = @()
+    if ($key -eq 'project') {
+        $sorts += @{ Expression = { -not [string]$_.project } }
+        $sorts += @{ Expression = { [regex]::Replace([string]$_.project, '\d+', { param($m) $m.Value.PadLeft(12, '0') }) } }
+    }
+    $sorts += @{ Expression = { $o = $script:TaskOrder[[string]$_.status]; if ($null -eq $o) { 9 } else { $o } } }
+    $sorts += @{ Expression = { if ($_.updated) { $_.updated } else { [datetime]::MinValue } }; Descending = $true }
+    return @($rows | Sort-Object $sorts)
+}
+
+# 前に読んだときと比べて、確認待ち・完了に変わったタスクを返す。$prev（id → 状態）は中で入れ替える。
+# 最初の読み込みでは知らせない。初めて見るタスクは、確認待ち・完了で、更新が 10 分以内のものだけ知らせる
+# （書いてすぐ状態が変わった分。ほかの PC の古いタスクが同期で届いたときに、まとめて知らせないため）
+function Get-TaskNotifications([object[]]$tasks, [hashtable]$prev, [bool]$first, [datetime]$now) {
+    $out = @(foreach ($t in @($tasks | Where-Object { $_ })) {
+        if ($first -or $t.status -notin 'waiting', 'done') { continue }
+        if ($prev.ContainsKey($t.id)) { if ($prev[$t.id] -ne $t.status) { $t } }
+        elseif ($t.updated -and $t.updated -ge $now.AddMinutes(-10)) { $t }
+    })
+    $prev.Clear()
+    foreach ($t in @($tasks | Where-Object { $_ })) { $prev[$t.id] = $t.status }
+    return $out
+}
+
+function Format-TaskTime($t, [datetime]$now) {
+    if (-not $t.updated) { return '' }
+    if ($t.updated.Date -eq $now.Date) { return $t.updated.ToString('HH:mm') }
+    return $t.updated.ToString('M/d HH:mm')
+}
+
+function Get-TaskLabel($t, [datetime]$now) {
+    $l = $script:TaskLabel[[string]$t.status]
+    if (-not $l) { $l = if ($t.status) { [string]$t.status } else { '不明' } }
+    if (Test-TaskStale $t $now) { $l += '・止まっているかも' }
+    return $l
+}
+
+function Get-TaskStatusText([string]$file, [object[]]$tasks) {
+    $c = $script:taskCache
+    if ($c.error) { return $c.error + $(if ($file) { '：' + $file } else { '' }) }
+    $s = 'タスク一覧：{0} 件' -f @($tasks).Count
+    if ($c.readAt -ne [datetime]::MinValue) { $s += '（' + $c.readAt.ToString('HH:mm:ss') + ' に読み込み）' }
+    return $s
 }

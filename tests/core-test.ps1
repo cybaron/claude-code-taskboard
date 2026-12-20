@@ -543,7 +543,7 @@ Section 13 '共有の状況の文（Get-ShareStatusText）' {
     $script:pub.error = ''
 }
 
-function Invoke-Hook([string]$profileDir, [string]$json) {
+function Invoke-Hook([string]$profileDir, [string]$json, [string]$entry = '') {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = 'powershell.exe'
     $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $appDir 'taskboard-hook.ps1') + '"'
@@ -553,6 +553,9 @@ function Invoke-Hook([string]$profileDir, [string]$json) {
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.EnvironmentVariables['USERPROFILE'] = $profileDir
+    # 試験を動かしている会話のアプリの種類を引き継がない（決めた値だけを渡す）
+    $psi.EnvironmentVariables.Remove('CLAUDE_CODE_ENTRYPOINT')
+    if ($entry) { $psi.EnvironmentVariables['CLAUDE_CODE_ENTRYPOINT'] = $entry }
     $p = [System.Diagnostics.Process]::Start($psi)
     $errTask = $p.StandardError.ReadToEndAsync()
     $outTask = $p.StandardOutput.ReadToEndAsync()
@@ -2126,6 +2129,193 @@ Section 41 '画面の倍率が変わったときの起動し直し（Test-DpiRes
     $g = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
     $after = $g.DpiX; $g.Dispose()
     Check '41-i' '読んだあとも、このプロセスの字の倍率は変わらない' ($before -eq $after) ("$before → $after")
+}
+
+# ---------------------------------------------------------------------------
+Section '42' 'タスク一覧（00_タスク一覧.json）の読み込み・並び・知らせ' {
+    $script:taskCache = @{ stamp = ''; tasks = $null; error = ''; readAt = [datetime]::MinValue }
+    $dir = New-TempDir 'tasklist'
+    $f = Join-Path $dir '00_タスク一覧.json'
+    $now = [datetime]'2026-12-18T15:00:00'
+    $j = @'
+{"version":1,"updated_at":"2026-12-18T14:00:00+09:00","extra":1,"tasks":[
+ {"id":"a","title":"作業A","project":"10 案件","app":"Orca","status":"running","created_at":"2026-12-18T14:00:00+09:00","updated_at":"2026-12-18T14:30:00+09:00","summary":"","next":"","newField":"x"},
+ {"id":"b","title":"作業B","project":"2 案件","app":"T3 Code","status":"waiting","created_at":"2026-12-18T10:00:00+09:00","updated_at":"2026-12-18T11:00:00+09:00","summary":"","next":"確認して"},
+ {"id":"c","title":"作業C","project":"10 案件","app":"不明","status":"done","created_at":"2026-12-10T10:00:00+09:00","updated_at":"2026-12-10T11:00:00+09:00","summary":"古い完了","next":""},
+ {"id":"d","title":"作業D","project":"2 案件","app":"Orca","status":"done","created_at":"2026-12-18T09:00:00+09:00","updated_at":"2026-12-18T13:00:00+09:00","summary":"済み","next":""},
+ {"id":"e","title":"作業E","project":"","app":"","status":"stopped","created_at":"2026-12-18T09:00:00+09:00","updated_at":"2026-12-18T12:00:00+09:00","summary":"","next":""},
+ {"id":"f","title":"止まった","project":"10 案件","app":"Orca","status":"running","created_at":"2026-12-18T09:00:00+09:00","updated_at":"2026-12-18T12:30:00+09:00","summary":"","next":""},
+ {"id":"g","title":"知らない状態","project":"10 案件","app":"Orca","status":"paused","created_at":"2026-12-18T09:00:00+09:00","updated_at":"2026-12-18T14:59:00+09:00","summary":"","next":""},
+ {"title":"番号なし","status":"running"}
+]}
+'@
+    [System.IO.File]::WriteAllText($f, $j, (New-Object System.Text.UTF8Encoding($true)))
+    $t = @(Read-TaskList $f $now)
+    Check '42-a' 'BOM 付きの中身を読め、番号（id）の無いものは外す・知らない項目は無視する' ($t.Count -eq 7 -and -not $script:taskCache.error) ("$($t.Count) $($script:taskCache.error)")
+    $a = $t | Where-Object id -eq 'a'
+    Check '42-b' '日時を日本時間の時刻として読む' ($a.updated -eq [datetime]'2026-12-18T14:30:00' -or $a.updated.ToUniversalTime() -eq ([datetimeoffset]'2026-12-18T14:30:00+09:00').UtcDateTime) ([string]$a.updated)
+
+    $v = @(Get-TaskView $t $now '' '' $false)
+    Check '42-c' '並びは 確認待ち→作業中→中断→完了→知らない状態、同じ状態は更新の新しい順。3日より前の完了は出さない' (($v.id -join ',') -eq 'b,a,f,e,d,g') ($v.id -join ',')
+    $v = @(Get-TaskView $t $now '' '' $true)
+    Check '42-d' '「3日より前も出す」なら古い完了も出す' (($v.id -join ',') -eq 'b,a,f,e,d,c,g') ($v.id -join ',')
+    $v = @(Get-TaskView $t $now '2 案件' '' $false)
+    Check '42-e' 'プロジェクトで絞る' (($v.id -join ',') -eq 'b,d') ($v.id -join ',')
+    $v = @(Get-TaskView $t $now '' 'Orca' $false)
+    Check '42-f' 'アプリで絞る' (($v.id -join ',') -eq 'a,f,d,g') ($v.id -join ',')
+    $v = @(Get-TaskView $t $now '' '' $false 'project')
+    Check '42-g' 'プロジェクトの順（数字は数の大きさ、名前の無い行は最後）' (($v.id -join ',') -eq 'b,d,a,f,g,e') ($v.id -join ',')
+
+    $f1 = $t | Where-Object id -eq 'f'
+    Check '42-h' '作業中のまま2時間以上更新が無ければ「止まっているかも」' ((Get-TaskLabel $f1 $now) -eq '作業中・止まっているかも' -and (Get-TaskLabel $a $now) -eq '作業中') (Get-TaskLabel $f1 $now)
+    Check '42-i' '知らない状態はそのまま出す' ((Get-TaskLabel ($t | Where-Object id -eq 'g') $now) -eq 'paused')
+    Check '42-j' '更新の時刻は今日なら時刻だけ、ほかの日は日付も' ((Format-TaskTime $a $now) -eq '14:30' -and (Format-TaskTime ($t | Where-Object id -eq 'c') $now) -eq '12/10 11:00')
+
+    # 知らせ
+    $prev = @{}
+    $n = @(Get-TaskNotifications $t $prev $true $now)
+    Check '42-k' '最初の読み込みでは知らせない' ($n.Count -eq 0 -and $prev['b'] -eq 'waiting')
+    $n = @(Get-TaskNotifications $t $prev $false $now)
+    Check '42-l' '変わっていなければ知らせない' ($n.Count -eq 0)
+
+    # 書き換え：a が確認待ち、f が完了、新しい h が完了、b は確認待ちのまま
+    $j2 = $j.Replace('"id":"a","title":"作業A","project":"10 案件","app":"Orca","status":"running"', '"id":"a","title":"作業A","project":"10 案件","app":"Orca","status":"waiting"')
+    $j2 = $j2.Replace('"id":"f","title":"止まった","project":"10 案件","app":"Orca","status":"running"', '"id":"f","title":"止まった","project":"10 案件","app":"Orca","status":"done"')
+    $j2 = $j2.Replace('{"title":"番号なし","status":"running"}', '{"id":"h","title":"新しい","status":"done","updated_at":"2026-12-18T14:59:00+09:00"}')
+    [System.IO.File]::WriteAllText($f, $j2, (New-Object System.Text.UTF8Encoding($false)))
+    (Get-Item $f).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddSeconds(5)
+    $t2 = @(Read-TaskList $f $now)
+    $n = @(Get-TaskNotifications $t2 $prev $false $now)
+    Check '42-m' '確認待ち・完了に変わったもの（新しく出た完了も）だけ知らせる' ((($n.id | Sort-Object) -join ',') -eq 'a,f,h') (($n.id | Sort-Object) -join ',')
+
+    # 初めて見るタスクでも、更新が 10 分より前のもの（ほかの PC から同期で届いた古い完了）は知らせない
+    $old = [pscustomobject]@{ id = 'z'; status = 'done'; updated = $now.AddMinutes(-30) }
+    $new = [pscustomobject]@{ id = 'y'; status = 'waiting'; updated = $now.AddMinutes(-2) }
+    $n = @(Get-TaskNotifications @($t2 + $old + $new) $prev $false $now)
+    Check '42-m2' '初めて見るタスクは、更新が 10 分以内のものだけ知らせる' ((($n.id) -join ',') -eq 'y') (($n.id) -join ',')
+    $n = @(Get-TaskNotifications @($t2 + $old + $new) $prev $false $now)
+    Check '42-m3' '同じ状態のままなら二度は知らせない' ($n.Count -eq 0)
+    $s1 = [pscustomobject]@{ status = 'running'; updated = $now.AddHours(-2) }
+    Check '42-h2' 'ちょうど2時間でも「止まっているかも」' (Test-TaskStale $s1 $now)
+
+    # tasks が配列でない中身は、壊れた中身として前の中身のまま
+    foreach ($bad in '{"version":1,"tasks":null}', '{"version":1,"tasks":{}}') {
+        [System.IO.File]::WriteAllText($f, $bad, (New-Object System.Text.UTF8Encoding($false)))
+        (Get-Item $f).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddSeconds(7)
+        $tb = @(Read-TaskList $f $now)
+        Check '42-m4' ('tasks が配列でない（' + $bad + '）ときは前の中身のまま') ($tb.Count -eq 8 -and $script:taskCache.error) ("$($tb.Count) $($script:taskCache.error)")
+        $script:taskCache.stamp = ''
+    }
+    # 空の配列はふつうに読む（あとで元に戻す）
+    [System.IO.File]::WriteAllText($f, '{"version":1,"tasks":[]}', (New-Object System.Text.UTF8Encoding($false)))
+    (Get-Item $f).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddSeconds(8)
+    $te = @(Read-TaskList $f $now)
+    Check '42-m5' '空の配列は 0 件として読む' ($te.Count -eq 0 -and -not $script:taskCache.error)
+    [System.IO.File]::WriteAllText($f, $j2, (New-Object System.Text.UTF8Encoding($false)))
+    (Get-Item $f).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddSeconds(9)
+    $null = @(Read-TaskList $f $now)
+
+    # 書きかけ（壊れた中身）を読んだら、前の中身のまま・理由を出す。直ったら読み直す
+    [System.IO.File]::WriteAllText($f, '{"version":1,"tasks":[{"id":"x"', (New-Object System.Text.UTF8Encoding($false)))
+    (Get-Item $f).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddSeconds(10)
+    $t3 = @(Read-TaskList $f $now)
+    Check '42-n' '壊れた中身のときは前に読めた中身を返し、理由を出す' ($t3.Count -eq 8 -and $script:taskCache.error -and (Get-TaskStatusText $f $t3) -like '*読めませんでした*') ("$($t3.Count) $($script:taskCache.error)")
+    [System.IO.File]::WriteAllText($f, $j2, (New-Object System.Text.UTF8Encoding($false)))
+    (Get-Item $f).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddSeconds(15)
+    $t4 = @(Read-TaskList $f $now)
+    Check '42-o' '直ったら読み直し、理由を消す' ($t4.Count -eq 8 -and -not $script:taskCache.error -and (Get-TaskStatusText $f $t4) -like 'タスク一覧：8 件*')
+    Remove-Item -LiteralPath $f
+    $t5 = @(Read-TaskList $f $now)
+    Check '42-p' 'ファイルが無いときも前の中身のまま、理由を出す' ($t5.Count -eq 8 -and $script:taskCache.error -like '*見つかりません*')
+
+    # 開いたまま書いている途中（共有の許しで開いている）でも読める
+    [System.IO.File]::WriteAllText($f, $j, (New-Object System.Text.UTF8Encoding($false)))
+    $fs = [System.IO.File]::Open($f, 'Open', 'ReadWrite', 'ReadWrite')
+    try { $t6 = @(Read-TaskList $f $now) } finally { $fs.Dispose() }
+    Check '42-q' 'ほかのプロセスが開いていても読める' ($t6.Count -eq 7 -and -not $script:taskCache.error) $script:taskCache.error
+
+    # ファイルの場所：config.json の指定 → info.json の下の claude space（1 つ下のフォルダも探す）
+    $home1 = New-TempDir 'taskhome'
+    New-Item -ItemType Directory -Path (Join-Path $home1 '.claude-taskboard') -Force | Out-Null
+    $savedLocal = $env:LOCALAPPDATA; $savedApp = $env:APPDATA
+    try {
+        $la = New-TempDir 'tasklocal'
+        $env:LOCALAPPDATA = $la; $env:APPDATA = ''
+        $dbx = New-TempDir 'taskdbx'
+        New-Item -ItemType Directory -Path (Join-Path $dbx 'someone\claude space') -Force | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $la 'Dropbox') -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $la 'Dropbox\info.json'), (@{ business = @{ path = $dbx } } | ConvertTo-Json), $script:utf8NoBom)
+        $p = Get-TaskListFile $home1
+        Check '42-r' 'info.json の場所の1つ下の claude space を見つける' ($p -eq (Join-Path $dbx 'someone\claude space\00_タスク一覧.json')) $p
+        New-Item -ItemType Directory -Path (Join-Path $dbx 'claude space') -Force | Out-Null
+        $p = Get-TaskListFile $home1
+        Check '42-s' 'info.json の場所のすぐ下に claude space があればそちら' ($p -eq (Join-Path $dbx 'claude space\00_タスク一覧.json')) $p
+        [System.IO.File]::WriteAllText((Join-Path $home1 '.claude-taskboard\config.json'), '{"taskListFile":"X:\\tasks.json"}', $script:utf8NoBom)
+        $p = Get-TaskListFile $home1
+        Check '42-t' 'config.json の taskListFile が先' ($p -eq 'X:\tasks.json') $p
+    } finally { $env:LOCALAPPDATA = $savedLocal; $env:APPDATA = $savedApp }
+}
+
+Section 43 'どのアプリの会話か（アプリの列）' {
+    Check '43-a' 'Claude のアプリ' ((Get-AppLabel 'claude-desktop') -ceq 'Claude アプリ')
+    Check '43-b' 'Orca' ((Get-AppLabel 'orca') -ceq 'Orca')
+    Check '43-c' 'T3 Code' ((Get-AppLabel 't3-code') -ceq 'T3 Code')
+    Check '43-d' '知らない値はそのまま' ((Get-AppLabel 'cli') -ceq 'cli')
+    Check '43-e' '空は空' ((Get-AppLabel '') -ceq '')
+    Check '43-t' '大文字は別の値として、そのまま（携帯版と同じ）' ((Get-AppLabel 'ORCA') -ceq 'ORCA')
+    Check '43-f' '決まった形でない値は出さない' ((Get-AppLabel '<b>x</b>') -ceq '' -and (Get-AppLabel ('a' * 41)) -ceq '')
+
+    # 会話の記録から読む（フックが記録する前からある会話）
+    $d = New-TempDir 'app'
+    $log = Join-Path $d 'session.jsonl'
+    Check '43-g' '会話の記録の場所が空なら空' ((Get-SessionApp '') -ceq '')
+    Write-Utf8 $log ('{"type":"user","entrypoint":"orca","message":"x"}' + "`n")
+    Check '43-h' '会話の記録の entrypoint を読む' ((Get-SessionApp $log) -ceq 'orca') (Get-SessionApp $log)
+    # 本文に引用された文字はエスケープされているので拾わない
+    [System.IO.File]::AppendAllText($log, '{"type":"user","message":"{\"entrypoint\":\"偽物\"}"}' + "`n", $script:utf8NoBom)
+    Check '43-i' '本文の中の文字は拾わない' ((Get-SessionApp $log) -ceq 'orca') (Get-SessionApp $log)
+    [System.IO.File]::AppendAllText($log, '{"type":"bridge-session","bridgeSessionId":"cse_01APP"}' + "`n", $script:utf8NoBom)
+    Check '43-j' 'ID も一緒に読める' ((Get-BridgeId $log) -ceq 'cse_01APP' -and (Get-SessionApp $log) -ceq 'orca')
+
+    $states = New-TempDir 'app-states'
+    Write-StateFile $states @{ session_id = 'a1'; kind = 'code'; status = 'done'; transcript = $log; updated = 'u1' }
+    Write-StateFile $states @{ session_id = 'a2'; kind = 'code'; status = 'done'; transcript = $log; updated = 'u1'; app = 't3-code' }
+    Write-StateFile $states @{ session_id = 'a3'; kind = 'code'; status = 'done'; transcript = $log; updated = 'u1'; app = 'bad value' }
+    $items = @(Read-LocalStates $states 'PC-A')
+    $a1 = $items | Where-Object { $_.session_id -eq 'a1' }
+    $a2 = $items | Where-Object { $_.session_id -eq 'a2' }
+    $a3 = $items | Where-Object { $_.session_id -eq 'a3' }
+    Check '43-k' 'フックの記録が無ければ会話の記録から' ($a1.app -ceq 'orca') $a1.app
+    Check '43-l' 'フックの記録を先に使う' ($a2.app -ceq 't3-code') $a2.app
+    Check '43-m' '形のおかしい記録は使わず会話の記録から' ($a3.app -ceq 'orca') $a3.app
+    $json = New-SnapshotJson 'PC-A' @($a2) 60 (Get-Date)
+    Check '43-n' '共有のファイルに入る' (@(($json | ConvertFrom-Json).sessions)[0].app -ceq 't3-code') $json
+
+    # アプリの種類だけが変わっても書き出す
+    Reset-Publisher
+    $share = New-TempDir 'app-share'
+    $t0 = Get-Date
+    Publish-Snapshot $share 'PC-A' @(Make-Session 's' 'done' 'u1' @{ app = '' }) $t0
+    $path = Join-Path $share 'snapshot-PC-A.json'
+    Publish-Snapshot $share 'PC-A' @(Make-Session 's' 'done' 'u1' @{ app = 'orca' }) $t0.AddSeconds(1)
+    Check '43-o' 'アプリの種類が変わったら書き出す' (@((Read-Json $path).sessions)[0].app -ceq 'orca') (Read-Utf8 $path)
+    $viewer = @(Get-RemoteItems @(Read-RemoteSnapshots $share 'PC-B' $t0.AddSeconds(1)))
+    Check '43-p' 'ほかの PC からも読める' ($viewer.Count -eq 1 -and $viewer[0].app -ceq 'orca')
+
+    # フックが環境変数を記録する
+    $prof = New-TempDir 'app-profile'
+    $tr = Join-Path $prof 'transcript.jsonl'
+    Write-Utf8 $tr '{}'
+    $stateFile = Join-Path $prof '.claude-taskboard\state\app-hook.json'
+    $h = @{ hook_event_name = 'UserPromptSubmit'; prompt = 'x'; session_id = 'app-hook'; cwd = 'D:\x'; transcript_path = $tr }
+    $r = Invoke-Hook $prof (([pscustomobject]$h) | ConvertTo-Json) 'orca'
+    Check '43-q' 'フックが CLAUDE_CODE_ENTRYPOINT を記録する' ($r.exit -eq 0 -and (Read-Json $stateFile).app -ceq 'orca') (Read-Utf8 $stateFile)
+    $h.hook_event_name = 'Stop'
+    $r = Invoke-Hook $prof (([pscustomobject]$h) | ConvertTo-Json)
+    Check '43-r' '環境変数が無いときは前の記録を残す' ((Read-Json $stateFile).app -ceq 'orca') (Read-Utf8 $stateFile)
+    $h.session_id = 'app-hook2'
+    $r = Invoke-Hook $prof (([pscustomobject]$h) | ConvertTo-Json) 'a b<c>'
+    Check '43-s' '形のおかしい値は記録しない' ((Read-Json (Join-Path $prof '.claude-taskboard\state\app-hook2.json')).app -ceq '')
 }
 
 # ---------------------------------------------------------------------------

@@ -114,7 +114,8 @@ main { padding: 8px 16px 24px; max-width: 900px; margin: 0 auto; }
 }
 .line1, .line2 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; min-width: 0; }
 .badge { font-weight: 700; font-size: 13px; padding: 0 6px; border-radius: 4px; background: rgba(127, 127, 127, 0.15); }
-.time, .pc { font-size: 13px; color: var(--muted); }
+.time, .pc, .app { font-size: 13px; color: var(--muted); }
+.app { white-space: nowrap; }
 .pc { margin-left: auto; }
 .proj { font-weight: 600; overflow-wrap: anywhere; }
 .title { overflow-wrap: anywhere; }

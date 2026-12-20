@@ -44,6 +44,9 @@ New-Item -ItemType Directory -Path $script:stateDir -Force | Out-Null
 
 $script:pcName = $env:COMPUTERNAME
 $script:shareDir = Get-ShareDir $base
+# タスク一覧（claude space\00_タスク一覧.json）の場所。見つからなければ 5 分ごとに探し直す
+$script:taskFile = Get-TaskListFile $base
+$script:nextTaskFileTry = (Get-Date).AddMinutes(5)
 if (Test-StartClaudeEnabled $base) {
     try {
         Start-Process 'powershell.exe' -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + (Join-Path $PSScriptRoot 'start-claude.ps1') + '"'))
@@ -193,10 +196,12 @@ $lv.MultiSelect = $false
 [void]$lv.Columns.Add('状態', (Px 130))
 [void]$lv.Columns.Add('プロジェクト', (Px 140))
 [void]$lv.Columns.Add('セッション名', (Px 200))
-[void]$lv.Columns.Add('PC', (Px 100))
+[void]$lv.Columns.Add('アプリ', (Px 100))
 [void]$lv.Columns.Add('指示', (Px 240))
 [void]$lv.Columns.Add('時間', (Px 180))
 [void]$lv.Columns.Add('結果（最後の返答）', (Px 190))
+# PC の列は一番うしろ（2026-12-20、利用者はメインPCでしか動かさないので、ほとんど同じ名前が並ぶ）
+[void]$lv.Columns.Add('PC', (Px 100))
 $split.Panel1.Controls.Add($lv)
 
 # 並び替え：「状態」の見出しで状態の順（いつもの並び）、「プロジェクト」の見出しでプロジェクト名の順。
@@ -245,6 +250,31 @@ $btnConfirmAll = New-Btn '完了をすべて確認済みにする' 210
 $btnConfirmAll.Enabled = $false
 $btnClear = New-Btn '完了・終了をまとめて消す' 190
 $btnClearSched = New-Btn '定期実行の回を消す' 150
+# タスク一覧のタブだけで出す絞り込み
+function New-BarLabel([string]$text) {
+    $l = New-Object System.Windows.Forms.Label
+    $l.Text = $text; $l.AutoSize = $true
+    $l.Margin = New-Object System.Windows.Forms.Padding((Px 8), (Px 12), (Px 2), (Px 3))
+    return $l
+}
+function New-BarCombo([int]$w) {
+    $c = New-Object System.Windows.Forms.ComboBox
+    $c.DropDownStyle = 'DropDownList'; $c.Width = Px $w
+    $c.Margin = New-Object System.Windows.Forms.Padding((Px 2), (Px 8), (Px 3), (Px 3))
+    [void]$c.Items.Add('すべて'); $c.SelectedIndex = 0
+    return $c
+}
+$lblProj = New-BarLabel 'プロジェクト'
+$cmbProj = New-BarCombo 200
+$lblApp = New-BarLabel 'アプリ'
+$cmbApp = New-BarCombo 130
+$chkOld = New-Object System.Windows.Forms.CheckBox
+$chkOld.Text = '3日より前の完了・中断も出す'
+$chkOld.AutoSize = $true
+$chkOld.Margin = New-Object System.Windows.Forms.Padding((Px 16), (Px 10), (Px 3), (Px 3))
+$sessCtrls = @($btnFolder, $btnRemove, $btnConfirmAll, $btnClear, $btnClearSched)
+$taskCtrls = @($lblProj, $cmbProj, $lblApp, $cmbApp, $chkOld)
+foreach ($c in $taskCtrls) { $c.Visible = $false }
 $chkTop = New-Object System.Windows.Forms.CheckBox
 $chkTop.Text = '常に手前'
 $chkTop.AutoSize = $true
@@ -254,7 +284,7 @@ $chkNotify.Text = 'Windows の通知'
 $chkNotify.AutoSize = $true
 $chkNotify.Margin = New-Object System.Windows.Forms.Padding((Px 16), (Px 10), (Px 3), (Px 3))
 $chkNotify.Checked = $script:notifyOn
-$bar.Controls.AddRange(@($btnFolder, $btnRemove, $btnConfirmAll, $btnClear, $btnClearSched, $chkTop, $chkNotify))
+$bar.Controls.AddRange(@($sessCtrls + $taskCtrls + @($chkTop, $chkNotify)))
 
 # ほかの PC からの最終更新を出す（同期や相手の PC が止まっても気づけるように）
 $statusStrip = New-Object System.Windows.Forms.StatusStrip
@@ -263,11 +293,50 @@ $statusText.Spring = $true
 $statusText.TextAlign = 'MiddleLeft'
 [void]$statusStrip.Items.Add($statusText)
 
-$form.Controls.Add($split)
+# セッション（フックで拾ったもの）と、タスク一覧（Claude が自分で書いたもの）はタブで分ける。
+# 同じ作業が両方に出ることがあるので、混ぜない
+$tabs = New-Object System.Windows.Forms.TabControl
+$tabs.Dock = 'Fill'
+$pageSess = New-Object System.Windows.Forms.TabPage
+$pageSess.Text = 'セッション'
+$pageSess.Controls.Add($split)
+$pageTask = New-Object System.Windows.Forms.TabPage
+$pageTask.Text = 'タスク一覧'
+
+$split2 = New-Object System.Windows.Forms.SplitContainer
+$split2.Dock = 'Fill'
+$split2.Orientation = 'Horizontal'
+$lvTask = New-Object System.Windows.Forms.ListView
+$lvTask.Dock = 'Fill'
+$lvTask.View = 'Details'
+$lvTask.FullRowSelect = $true
+$lvTask.GridLines = $true
+$lvTask.HideSelection = $false
+$lvTask.MultiSelect = $false
+[System.Windows.Forms.ListView].GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'NonPublic,Instance').SetValue($lvTask, $true, $null)
+[void]$lvTask.Columns.Add('状態', (Px 190))
+[void]$lvTask.Columns.Add('プロジェクト', (Px 150))
+[void]$lvTask.Columns.Add('作業', (Px 260))
+[void]$lvTask.Columns.Add('アプリ', (Px 90))
+[void]$lvTask.Columns.Add('更新', (Px 100))
+[void]$lvTask.Columns.Add('結果', (Px 220))
+[void]$lvTask.Columns.Add('次にやること', (Px 200))
+$split2.Panel1.Controls.Add($lvTask)
+$detailTask = New-Object System.Windows.Forms.TextBox
+$detailTask.Dock = 'Fill'
+$detailTask.Multiline = $true
+$detailTask.ReadOnly = $true
+$detailTask.ScrollBars = 'Vertical'
+$detailTask.BackColor = [System.Drawing.Color]::White
+$split2.Panel2.Controls.Add($detailTask)
+$pageTask.Controls.Add($split2)
+$tabs.TabPages.AddRange(@($pageSess, $pageTask))
+$form.Controls.Add($tabs)
 $form.Controls.Add($bar)
 $form.Controls.Add($statusStrip)
 # 一覧と詳細の境目。大きさが決まってから指定する（先に指定すると小さい値に丸められる）
 $split.SplitterDistance = [int]($split.Height * 0.68)
+$script:split2Set = $false
 
 function Get-Selected {
     if ($lv.SelectedItems.Count -eq 0) { return $null }
@@ -281,6 +350,8 @@ function Show-Detail {
     $nl = "`r`n"
     $t = '状態: ' + $script:Label[$o.eff] + '    ' + (Format-Time $o) + $nl
     if ($o.title) { $t += 'セッション名: ' + $o.title + $nl }
+    $ap = Get-AppLabel ([string]$o.app)
+    if ($ap) { $t += 'アプリ: ' + $ap + $nl }
     $t += 'PC: ' + $o.pc + $nl
     if ($o.sched) { $t += '定期実行: ' + $o.sched + $nl }
     if ($o.rcOff) { $t += (Format-RcOff $o) + $nl }
@@ -300,7 +371,7 @@ function Show-Detail {
 }
 
 function Update-List([object[]]$items) {
-    $sig = ($items | ForEach-Object { '{0}|{1}|{2}|{3}|{4}' -f $_.session_id, $_.eff, $_.updated, $_.title, $_.rcOff }) -join ';'
+    $sig = ($items | ForEach-Object { '{0}|{1}|{2}|{3}|{4}|{5}' -f $_.session_id, $_.eff, $_.updated, $_.title, $_.rcOff, $_.app }) -join ';'
     if ($sig -eq $script:lastSig -and $lv.Items.Count -eq $items.Count) {
         # 並びが同じなら時間の列だけ更新。文字が変わらない行は触らない（入れるだけで描き直される）
         for ($i = 0; $i -lt $items.Count; $i++) {
@@ -324,10 +395,11 @@ function Update-List([object[]]$items) {
         $it = New-Object System.Windows.Forms.ListViewItem($label)
         [void]$it.SubItems.Add($proj)
         [void]$it.SubItems.Add((One-Line ([string]$o.title) 120))
-        [void]$it.SubItems.Add([string]$o.pc)
+        [void]$it.SubItems.Add((Get-AppLabel ([string]$o.app)))
         [void]$it.SubItems.Add((One-Line ([string]$o.prompt) 120))
         [void]$it.SubItems.Add((Format-Time $o))
         [void]$it.SubItems.Add((One-Line ([string]$o.result) 120))
+        [void]$it.SubItems.Add([string]$o.pc)
         $it.Tag = [string]$o.session_id
         $c = $script:RowColor[$o.eff]; if ($c) { $it.BackColor = $c }
         if ($o.eff -in 'permission', 'done') { $it.Font = $uiFontBold }
@@ -339,6 +411,141 @@ function Update-List([object[]]$items) {
         $lv.TopItem = $lv.Items[[Math]::Min($topIndex, $lv.Items.Count - 1)]
     }
     Show-Detail
+}
+
+# ---------- タスク一覧のタブ ----------
+$script:allTasks = @()
+$script:taskRows = @()
+$script:taskPrev = @{}
+$script:taskFirst = $true
+$script:taskSig = ''
+$script:taskSortKey = 'state'
+$script:fillingCombo = $false
+$script:TaskColor = @{
+    waiting = $script:RowColor.permission; running = $script:RowColor.running
+    stopped = $script:RowColor.ended; done = $script:RowColor.done
+}
+
+function Set-TaskSortKey([string]$key) {
+    $script:taskSortKey = $key
+    $lvTask.Columns[0].Text = '状態' + $(if ($key -eq 'state') { ' ▼' } else { '' })
+    $lvTask.Columns[1].Text = 'プロジェクト' + $(if ($key -eq 'project') { ' ▼' } else { '' })
+}
+Set-TaskSortKey 'state'
+
+function Get-TaskFilter([System.Windows.Forms.ComboBox]$c) {
+    if ($c.SelectedIndex -le 0) { return '' }
+    return [string]$c.SelectedItem
+}
+
+# 選ぶ欄の中身を、今あるプロジェクト・アプリにそろえる。選んでいたものが無くなったら「すべて」に戻す
+function Set-ComboItems([System.Windows.Forms.ComboBox]$c, [string[]]$values) {
+    $want = @('すべて') + @($values | Where-Object { $_ })
+    $have = @($c.Items | ForEach-Object { [string]$_ })
+    if (($want -join "`n") -ceq ($have -join "`n")) { return }
+    $sel = [string]$c.SelectedItem
+    $script:fillingCombo = $true
+    try {
+        $c.BeginUpdate(); $c.Items.Clear(); [void]$c.Items.AddRange([object[]]$want); $c.EndUpdate()
+        $i = [array]::IndexOf($want, $sel); if ($i -lt 0) { $i = 0 }
+        $c.SelectedIndex = $i
+    } finally { $script:fillingCombo = $false }
+}
+
+function Get-SelectedTask {
+    if ($lvTask.SelectedItems.Count -eq 0) { return $null }
+    $id = [string]$lvTask.SelectedItems[0].Tag
+    return ($script:taskRows | Where-Object { $_.id -eq $id } | Select-Object -First 1)
+}
+
+function Show-TaskDetail {
+    $o = Get-SelectedTask
+    if (-not $o) {
+        $t = if ($lvTask.Items.Count -eq 0) { 'ここに出すタスクはありません。Claude が作業を受けると、ここに出ます（絞り込みと「3日より前の完了・中断も出す」も確かめてください）。' } else { '' }
+        if ($detailTask.Text -cne $t) { $detailTask.Text = $t }
+        return
+    }
+    $now = Get-Date
+    $nl = "`r`n"
+    $t = '状態: ' + (Get-TaskLabel $o $now) + $nl
+    $t += '作業: ' + $o.title + $nl
+    if ($o.project) { $t += 'プロジェクト: ' + $o.project + $nl }
+    if ($o.app) { $t += 'アプリ: ' + $o.app + $nl }
+    if ($o.created) { $t += '始めた日時: ' + $o.created.ToString('M/d HH:mm') + $nl }
+    if ($o.updated) { $t += '最後の更新: ' + $o.updated.ToString('M/d HH:mm') + $nl }
+    if (Test-TaskStale $o $now) { $t += ('※作業中のまま {0} 時間以上、更新がありません。止まっているかもしれません。' -f $script:TaskStaleHours) + $nl }
+    if ($o.summary) { $t += $nl + '■ 結果' + $nl + $o.summary + $nl }
+    if ($o.next) { $t += $nl + '■ 次にやること' + $nl + $o.next + $nl }
+    if ($detailTask.Text -cne $t) { $detailTask.Text = $t }
+}
+
+function Update-TaskList {
+    $now = Get-Date
+    $rows = @(Get-TaskView $script:allTasks $now (Get-TaskFilter $cmbProj) (Get-TaskFilter $cmbApp) $chkOld.Checked $script:taskSortKey)
+    $script:taskRows = $rows
+    $sig = ($rows | ForEach-Object { @($_.id, (Get-TaskLabel $_ $now), (Format-TaskTime $_ $now), $_.title, $_.project, $_.app, $_.summary, $_.next) -join '|' }) -join "`n"
+    if ($sig -ceq $script:taskSig -and $lvTask.Items.Count -eq $rows.Count) { Show-TaskDetail; return }
+    $script:taskSig = $sig
+    $selId = $null
+    if ($lvTask.SelectedItems.Count -gt 0) { $selId = [string]$lvTask.SelectedItems[0].Tag }
+    $topIndex = if ($lvTask.TopItem) { $lvTask.TopItem.Index } else { 0 }
+    $lvTask.BeginUpdate()
+    $lvTask.Items.Clear()
+    foreach ($o in $rows) {
+        $it = New-Object System.Windows.Forms.ListViewItem((Get-TaskLabel $o $now))
+        [void]$it.SubItems.Add([string]$o.project)
+        [void]$it.SubItems.Add((One-Line $o.title 120))
+        [void]$it.SubItems.Add([string]$o.app)
+        [void]$it.SubItems.Add((Format-TaskTime $o $now))
+        [void]$it.SubItems.Add((One-Line $o.summary 120))
+        [void]$it.SubItems.Add((One-Line $o.next 120))
+        $it.Tag = [string]$o.id
+        $c = $script:TaskColor[[string]$o.status]; if ($c) { $it.BackColor = $c }
+        if ($o.status -eq 'waiting') { $it.Font = $uiFontBold }
+        [void]$lvTask.Items.Add($it)
+        if ($selId -and $selId -eq [string]$o.id) { $it.Selected = $true }
+    }
+    $lvTask.EndUpdate()
+    if ($topIndex -gt 0 -and $lvTask.Items.Count -gt 0) {
+        $lvTask.TopItem = $lvTask.Items[[Math]::Min($topIndex, $lvTask.Items.Count - 1)]
+    }
+    Show-TaskDetail
+}
+
+# タスク一覧を読み、確認待ち・完了に変わったものを知らせる（Refresh-All から呼ぶ）
+function Refresh-Tasks([datetime]$now) {
+    if (-not $script:taskFile -and $now -ge $script:nextTaskFileTry) {
+        $script:nextTaskFileTry = $now.AddMinutes(5)
+        $script:taskFile = Get-TaskListFile $base
+    }
+    $all = @(Read-TaskList $script:taskFile $now)
+    $script:allTasks = $all
+    # 一度も読めていない間は知らせない（あとで読めたとき、前からの確認待ち・完了をまとめて知らせないように）
+    $loaded = $null -ne $script:taskCache.tasks
+    foreach ($t in @(Get-TaskNotifications $all $script:taskPrev (-not $loaded -or $script:taskFirst) $now)) {
+        $kind = if ($t.status -eq 'waiting') { '確認待ち' } else { '完了' }
+        $sub = @(@($t.project, $t.app) | Where-Object { $_ })
+        $body = if ($sub.Count) { '（' + ($sub -join '／') + '）' } else { '' }
+        $extra = if ($t.status -eq 'waiting' -and $t.next) { $t.next } else { $t.summary }
+        if ($extra) { $body += "`n" + (One-Line $extra 80) }
+        if (-not $body) { $body = $kind }
+        $icon = if ($t.status -eq 'waiting') { [System.Windows.Forms.ToolTipIcon]::Warning } else { [System.Windows.Forms.ToolTipIcon]::Info }
+        Show-Balloon 8000 ($kind + '：' + (One-Line $t.title 50)) $body $icon
+    }
+    if ($loaded) { $script:taskFirst = $false }
+    $nWait = @($all | Where-Object { $_.status -eq 'waiting' }).Count
+    $pt = if ($nWait -gt 0) { "タスク一覧（確認待ち $nWait）" } else { 'タスク一覧' }
+    if ($pageTask.Text -cne $pt) { $pageTask.Text = $pt }
+    if ($form.Visible) {
+        $projs = @($all | ForEach-Object { [string]$_.project } | Where-Object { $_ } | Select-Object -Unique | Sort-Object { [regex]::Replace($_, '\d+', { param($m) $m.Value.PadLeft(12, '0') }) })
+        $apps = @($all | ForEach-Object { [string]$_.app } | Where-Object { $_ } | Select-Object -Unique | Sort-Object)
+        Set-ComboItems $cmbProj $projs
+        Set-ComboItems $cmbApp $apps
+        if ($tabs.SelectedTab -eq $pageTask) {
+            $statusText.Text = Get-TaskStatusText $script:taskFile $all
+            Update-TaskList
+        }
+    }
 }
 
 # ---------- タスクトレイ ----------
@@ -500,6 +707,14 @@ function Refresh-All {
     $notify.Text = $tip
     $form.Text = "Claude タスクボード　（$tip）"
     $statusText.Text = Get-ShareStatusText $script:shareDir $snaps
+    # タスク一覧で何か起きても、セッションの一覧の更新は止めない
+    try { Refresh-Tasks $now }
+    catch {
+        if ($_.Exception.Message -ne $script:lastTaskError) {
+            $script:lastTaskError = $_.Exception.Message
+            try { Add-Content -LiteralPath (Join-Path $base '.claude-taskboard\error.log') -Value ('{0} タスク一覧: {1} ({2})' -f (Get-Date).ToString('o'), $_.Exception.Message, $_.InvocationInfo.PositionMessage) -Encoding UTF8 } catch { }
+        }
+    }
 
     if ($form.Visible) {
         Update-List $items
@@ -583,6 +798,28 @@ $form.Add_FormClosing({
 })
 
 $lv.Add_SelectedIndexChanged({ Show-Detail })
+$lvTask.Add_SelectedIndexChanged({ Show-TaskDetail })
+$lvTask.Add_ColumnClick({
+    param($s, $e)
+    $key = switch ($e.Column) { 0 { 'state' } 1 { 'project' } default { $null } }
+    if ($key -and $key -ne $script:taskSortKey) { Set-TaskSortKey $key; Update-TaskList }
+})
+$cmbProj.Add_SelectedIndexChanged({ if (-not $script:fillingCombo) { Update-TaskList } })
+$cmbApp.Add_SelectedIndexChanged({ if (-not $script:fillingCombo) { Update-TaskList } })
+$chkOld.Add_CheckedChanged({ Update-TaskList })
+# タブを切り替えたら、下のボタンもそのタブのものにする
+$tabs.Add_SelectedIndexChanged({
+    $isTask = $tabs.SelectedTab -eq $pageTask
+    foreach ($c in $sessCtrls) { $c.Visible = -not $isTask }
+    foreach ($c in $taskCtrls) { $c.Visible = $isTask }
+    # 見えていないタブの境目は大きさが決まらないので、初めて開いたときに決める
+    if ($isTask -and -not $script:split2Set -and $split2.Height -gt 0) {
+        $split2.SplitterDistance = [int]($split2.Height * 0.68)
+        $script:split2Set = $true
+    }
+    $script:lastSig = ''; $script:taskSig = ''
+    Refresh-All
+})
 
 # 行をクリックしたら Windows アプリのそのセッションを開き、完了の行なら確認済みにする。
 # 確認済みにすると行が下へ動き、同じ場所に別の行が来る。直後のクリック（ゆっくりした

@@ -228,3 +228,18 @@ test('リモート操作が切れた会話：状態に「・切断」、詳細�
     assert.equal(core.rcOffText(b), '');
     assert.match(core.rcOffText({ rcOff: 'noapp' }), /アプリが動いていません/);
 });
+
+test('アプリの名前（PC の Get-AppLabel と同じ）', () => {
+    assert.equal(core.appLabel('claude-desktop'), 'Claude アプリ');
+    assert.equal(core.appLabel('orca'), 'Orca');
+    assert.equal(core.appLabel('t3-code'), 'T3 Code');
+    assert.equal(core.appLabel('cli'), 'cli');
+    assert.equal(core.appLabel(''), '');
+    assert.equal(core.appLabel(undefined), '');
+    assert.equal(core.appLabel(123), '');
+    assert.equal(core.appLabel('<b>x</b>'), '');
+    assert.equal(core.appLabel('a'.repeat(41)), '');
+    assert.equal(core.appLabel('constructor'), 'constructor');
+    const items = core.buildItems([snap('MAIN-PC', [s('a', 'done', { app: 'orca' })])], {});
+    assert.equal(items[0].app, 'orca');
+});

@@ -47,7 +47,7 @@ try {
     $h = [ordered]@{
         session_id = $sid; kind = 'code'; cwd = ''; project = ''; status = 'idle'
         prompt = ''; result = ''; message = ''; started = $now; updated = $now
-        finished = ''; notified = ''; transcript = ''; background = ''; host = ''
+        finished = ''; notified = ''; transcript = ''; background = ''; host = ''; app = ''
     }
     if (Test-Path -LiteralPath $file) {
         try {
@@ -64,6 +64,9 @@ try {
     # Windows アプリのセッションの ID（local_…）。回復のときに、アプリでこのセッションを開くのに使う
     $hostId = [string]$env:CLAUDE_CODE_HOST_SESSION_ID
     if ($hostId -match '^local_[0-9a-fA-F-]{36}$') { $h.host = $hostId }
+    # どのアプリで動いている会話か（claude-desktop・orca・t3-code など。2026-12-20）。一覧の「アプリ」の列に出す
+    $entry = [string]$env:CLAUDE_CODE_ENTRYPOINT
+    if ($entry -cmatch '\A[A-Za-z0-9._-]{1,40}\z') { $h.app = $entry }
 
     switch ([string]$in.hook_event_name) {
         'SessionStart' {
